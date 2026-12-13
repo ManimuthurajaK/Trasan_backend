@@ -24,8 +24,14 @@ app.get('/api/health', async (_req, res) => {
   try {
     await prisma.$queryRaw`SELECT 1`;
     res.json({ success: true, data: { status: 'ok', database: 'connected' } });
-  } catch {
-    res.status(503).json({ success: false, error: { message: 'PostgreSQL connection failed. Check the server and DATABASE_URL credentials.' } });
+  } catch (error) {
+    console.error('API health check failed:', error.code || error.name || 'UnknownError');
+    const message = error.code === 'P1000'
+      ? 'PostgreSQL rejected DATABASE_URL credentials. Update backend/.env with the correct local role password, then restart the backend.'
+      : error.code === 'P1017'
+        ? 'PostgreSQL closed the connection. Confirm the PostgreSQL service is stable and verify backend/.env DATABASE_URL.'
+        : 'PostgreSQL is unavailable. Confirm the PostgreSQL service is running and verify backend/.env DATABASE_URL.';
+    res.status(503).json({ success: false, error: { message } });
   }
 });
 
@@ -41,11 +47,10 @@ const mailer = env.smtpHost && env.smtpPort && env.smtpUser && env.smtpPassword 
 app.post('/api/auth/forgot-password', passwordResetLimiter, async (req, res, next) => {
   const input = forgotPasswordSchema.safeParse(req.body);
   if (!input.success) return res.status(400).json({ success: false, error: { message: 'Enter a valid email address.' } });
-  if (!mailer) return res.status(503).json({ success: false, error: { message: 'Password reset email is not configured. Add SMTP settings and retry.' } });
   try {
     const email = input.data.email.toLowerCase();
     const user = await prisma.user.findUnique({ where: { email }, select: { id: true, email: true, isActive: true } });
-    if (user?.isActive) {
+    if (user?.isActive && (mailer || env.nodeEnv === 'development')) {
       const token = randomBytes(32).toString('base64url');
       const tokenHash = createHash('sha256').update(token).digest('hex');
       const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
@@ -55,15 +60,24 @@ app.post('/api/auth/forgot-password', passwordResetLimiter, async (req, res, nex
       });
       const resetUrl = new URL('/reset-password', env.frontendOrigin);
       resetUrl.searchParams.set('token', token);
-      await mailer.sendMail({
-        from: env.smtpFrom,
-        to: user.email,
-        subject: 'Reset your Trasan password',
-        text: `Use this link to reset your Trasan password. It expires in one hour: ${resetUrl}`,
-        html: `<p>We received a request to reset your Trasan password.</p><p><a href="${resetUrl}">Reset password</a></p><p>This link expires in one hour. If you did not request this, you can ignore this email.</p>`,
-      });
+      if (mailer) {
+        await mailer.sendMail({
+          from: env.smtpFrom,
+          to: user.email,
+          subject: 'Reset your Trasan password',
+          text: `Use this link to reset your Trasan password. It expires in one hour: ${resetUrl}`,
+          html: `<p>We received a request to reset your Trasan password.</p><p><a href="${resetUrl}">Reset password</a></p><p>This link expires in one hour. If you did not request this, you can ignore this email.</p>`,
+        });
+      } else if (env.nodeEnv === 'development') {
+        console.info(`Development password reset link for ${user.email}: ${resetUrl}`);
+      }
     }
-    res.json({ success: true, data: { message: 'If an active account exists for that email, a password reset link has been sent.' } });
+    const message = mailer
+      ? 'If an active account exists for that email, a password reset link has been sent.'
+      : env.nodeEnv === 'development'
+        ? 'If an active account exists, a reset link was created. Check the backend terminal (development only).'
+        : 'If an active account exists for that email, a password reset link has been sent.';
+    res.json({ success: true, data: { message } });
   } catch (error) { next(error); }
 });
 
@@ -343,9 +357,17 @@ app.post('/api/leads', enquiryLimiter, async (req, res, next) => {
 
 app.use((req, res) => res.status(404).json({ success: false, error: { message: `Route not found: ${req.method} ${req.path}` } }));
 app.use((error, _req, res, _next) => {
-  const databaseUnavailable = error.name?.startsWith('PrismaClient') || ['P1001', 'ECONNREFUSED', 'ETIMEDOUT'].includes(error.code) || ['ECONNREFUSED', 'ETIMEDOUT'].includes(error.cause?.code);
+  const databaseAuthenticationFailed = error.code === 'P1000';
+  const databaseConnectionClosed = error.code === 'P1017';
+  const databaseUnavailable = error.name?.startsWith('PrismaClient') || ['P1000', 'P1001', 'P1003', 'P1008', 'P1017', 'ECONNREFUSED', 'ETIMEDOUT'].includes(error.code) || ['ECONNREFUSED', 'ETIMEDOUT'].includes(error.cause?.code);
   const status = databaseUnavailable ? 503 : Number.isInteger(error.status) ? error.status : 500;
-  if (status >= 500) console.error('API request failed:', error);
-  const message = databaseUnavailable ? 'PostgreSQL connection failed. Verify the server and DATABASE_URL, then apply migrations and run npm run db:seed.' : status === 500 ? 'Internal server error' : error.message;
+  if (status >= 500) console.error('API request failed:', error.code || error.name || 'UnknownError');
+  const message = databaseAuthenticationFailed
+    ? 'PostgreSQL rejected the configured credentials. Update DATABASE_URL in backend/.env to match the local PostgreSQL username and password, then restart the backend.'
+    : databaseConnectionClosed
+      ? 'PostgreSQL closed the connection. Confirm the database service is stable, then retry the request.'
+      : databaseUnavailable
+      ? 'PostgreSQL is unavailable. Start the database and verify DATABASE_URL in backend/.env, then apply migrations and run npm run db:seed.'
+      : status === 500 ? 'Internal server error' : error.message;
   res.status(status).json({ success: false, error: { message } });
 });

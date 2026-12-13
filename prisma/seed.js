@@ -69,7 +69,8 @@ try {
   for (const account of bootstrapAccounts) {
     if (!account.email && !account.password) continue;
     const developmentAdmin = account.roleName === 'Admin' && env.nodeEnv === 'development' && env.allowInsecureDevAdmin;
-    const minimumPasswordLength = developmentAdmin ? 6 : 12;
+    const developmentTrainer = account.roleName === 'Trainer' && env.nodeEnv === 'development';
+    const minimumPasswordLength = developmentAdmin ? 6 : developmentTrainer ? 8 : 12;
     if (!account.email || !account.password || account.password.length < minimumPasswordLength) throw new Error(`${account.roleName} bootstrap requires an email and a password of at least ${minimumPasswordLength} characters.`);
     const role = await prisma.role.findUniqueOrThrow({ where: { name: account.roleName } });
     const email = account.email.trim().toLowerCase();
